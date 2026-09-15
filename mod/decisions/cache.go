@@ -4,8 +4,10 @@ package decisions
 
 import (
 	"net/netip"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/crowdsecurity/crowdsec/pkg/models"
 )
@@ -17,10 +19,20 @@ import (
 type Cache struct {
 	mu        sync.RWMutex
 	decisions map[int64]*models.Decision
+	exact     map[netip.Addr]*models.Decision
+	ranges    []rangeDecision
+}
+
+type rangeDecision struct {
+	prefix   netip.Prefix
+	decision *models.Decision
 }
 
 func NewCache() *Cache {
-	return &Cache{decisions: make(map[int64]*models.Decision)}
+	return &Cache{
+		decisions: make(map[int64]*models.Decision),
+		exact:     make(map[netip.Addr]*models.Decision),
+	}
 }
 
 // Apply updates the cache with one response from /v1/decisions/stream.
@@ -44,6 +56,7 @@ func (c *Cache) Apply(update *models.DecisionsStreamResponse) {
 		}
 		c.decisions[decision.ID] = decision
 	}
+	c.rebuildIndexLocked(time.Now())
 }
 
 // GetBan returns the most specific matching IP or CIDR ban decision, if any.
@@ -56,50 +69,65 @@ func (c *Cache) GetBan(rawIP string) *models.Decision {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	var best *models.Decision
-	bestSpecificity := -1
-	for _, decision := range c.decisions {
-		specificity, matches := decisionMatchSpecificity(decision, ip)
-		if !matches {
-			continue
-		}
-		if best == nil || specificity > bestSpecificity || (specificity == bestSpecificity && decision.ID > best.ID) {
-			best = decision
-			bestSpecificity = specificity
+	if decision, ok := c.exact[ip]; ok {
+		return decision
+	}
+	for _, candidate := range c.ranges {
+		if candidate.prefix.Contains(ip) {
+			return candidate.decision
 		}
 	}
-
-	return best
+	return nil
 }
 
-func decisionMatchSpecificity(decision *models.Decision, ip netip.Addr) (int, bool) {
-	if decision == nil || decision.Scope == nil || decision.Value == nil {
-		return 0, false
+// rebuildIndexLocked parses decisions once per stream update instead of once
+// per proxied request. It also drops entries whose expiry time has passed in
+// case a deletion event was missed.
+func (c *Cache) rebuildIndexLocked(now time.Time) {
+	exact := make(map[netip.Addr]*models.Decision)
+	ranges := make([]rangeDecision, 0)
+
+	for id, decision := range c.decisions {
+		if decision == nil || decision.Scope == nil || decision.Value == nil || isExpired(decision, now) {
+			delete(c.decisions, id)
+			continue
+		}
+
+		switch strings.ToLower(*decision.Scope) {
+		case "ip":
+			if ip, err := netip.ParseAddr(*decision.Value); err == nil {
+				if existing, ok := exact[ip]; !ok || decision.ID > existing.ID {
+					exact[ip] = decision
+				}
+				continue
+			}
+			prefix, err := netip.ParsePrefix(*decision.Value)
+			if err == nil {
+				ranges = append(ranges, rangeDecision{prefix: prefix, decision: decision})
+			}
+		case "range":
+			prefix, err := netip.ParsePrefix(*decision.Value)
+			if err == nil {
+				ranges = append(ranges, rangeDecision{prefix: prefix, decision: decision})
+			}
+		}
 	}
 
-	switch strings.ToLower(*decision.Scope) {
-	case "ip":
-		decisionIP, err := netip.ParseAddr(*decision.Value)
-		if err == nil {
-			return decisionIP.BitLen() + 1, decisionIP == ip
+	sort.Slice(ranges, func(i, j int) bool {
+		if ranges[i].prefix.Bits() != ranges[j].prefix.Bits() {
+			return ranges[i].prefix.Bits() > ranges[j].prefix.Bits()
 		}
-		// CAPI decisions may be represented as an IP scope with a /32 or
-		// /128 suffix, so accept a valid prefix here as well.
-		prefix, err := netip.ParsePrefix(*decision.Value)
-		if err != nil || !prefix.Contains(ip) {
-			return 0, false
-		}
-		if prefix.Bits() == ip.BitLen() {
-			return prefix.Bits() + 1, true
-		}
-		return prefix.Bits(), true
-	case "range":
-		prefix, err := netip.ParsePrefix(*decision.Value)
-		if err != nil || !prefix.Contains(ip) {
-			return 0, false
-		}
-		return prefix.Bits(), true
-	default:
-		return 0, false
+		return ranges[i].decision.ID > ranges[j].decision.ID
+	})
+
+	c.exact = exact
+	c.ranges = ranges
+}
+
+func isExpired(decision *models.Decision, now time.Time) bool {
+	if decision.Until == "" {
+		return false
 	}
+	until, err := time.Parse(time.RFC3339, decision.Until)
+	return err == nil && !until.After(now)
 }

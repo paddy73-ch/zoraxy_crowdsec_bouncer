@@ -2,6 +2,7 @@ package decisions
 
 import (
 	"testing"
+	"time"
 
 	"github.com/crowdsecurity/crowdsec/pkg/models"
 )
@@ -10,6 +11,20 @@ func str(value string) *string { return &value }
 
 func decision(id int64, scope, value, decisionType string) *models.Decision {
 	return &models.Decision{ID: id, Scope: str(scope), Value: str(value), Type: str(decisionType)}
+}
+
+func TestCacheDropsExpiredDecisionsWhenRebuildingIndex(t *testing.T) {
+	cache := NewCache()
+	decision := decision(4, "ip", "203.0.113.9", "ban")
+	decision.Until = time.Now().Add(-time.Minute).Format(time.RFC3339)
+
+	cache.Apply(&models.DecisionsStreamResponse{New: []*models.Decision{decision}})
+	if got := cache.GetBan("203.0.113.9"); got != nil {
+		t.Fatalf("GetBan() = %#v, want nil for expired decision", got)
+	}
+	if got := len(cache.decisions); got != 0 {
+		t.Fatalf("cached decisions = %d, want 0", got)
+	}
 }
 
 func TestCacheAppliesNewAndDeletedDecisions(t *testing.T) {

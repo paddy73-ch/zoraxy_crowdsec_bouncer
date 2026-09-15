@@ -112,7 +112,7 @@ func apiMetricsHandler(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 
-			value := metric.GetGauge().GetValue()
+			value := metric.GetCounter().GetValue()
 
 			if metricName == string(metrics.DROPPED_REQUESTS) {
 				response.BlockedRequests[hostname] = value
@@ -181,9 +181,7 @@ func storeVersionCheckResult(latestVersion string, err error) {
 		LatestVersion: latestVersion,
 		err:           err,
 	}
-	if err != nil {
-		versionCheckLastCheck = time.Now()
-	}
+	versionCheckLastCheck = time.Now()
 }
 
 // Uses the GitHub API to check the latest version of the plugin.
@@ -193,7 +191,7 @@ func versionCheck() (string, error) {
 	const HEADER_KEY = "Accept"
 	const HEADER_VALUE = "application/vnd.github.v3+json"
 
-	if time.Since(versionCheckLastCheck) < versionCheckRateLimit {
+	if time.Since(versionCheckLastCheck) >= versionCheckRateLimit {
 		versionCheckOnce = sync.Once{} // Reset for next call
 	}
 
